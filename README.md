@@ -10,6 +10,11 @@ auto-discovery.
 No cloud, no cutting the loop: the Arduino sits alongside the original panel, which
 keeps working exactly as before.
 
+<p align="center">
+  <img src="img/panel.jpg" alt="The sauna control panel: timer and temperature displays, heat and power LEDs, light, colour, power and up/down buttons" width="320">
+  <img src="img/installed.jpg" alt="The Arduino in its cover under the bench, tapping the panel ribbon through an inline splitter" width="420">
+</p>
+
 Tested on a 2012 Dynamic / Golden Designs / Maxxus family cabin (panel board
 L001B-K). Other cabins with the same panel family should work; a different panel
 needs the map re-measured (see [Porting to another panel](#porting-to-another-panel)).
@@ -89,6 +94,15 @@ flowchart LR
 Identify the wires by continuity to the panel's chips rather than by colour; the
 table lists the chip pins. D2–D6 must stay as they are (the sketch reads them as
 one port register); D6 is an input except during an injected press.
+
+The tap on this build: the panel ribbon passes straight through an inline
+connector and each wire is branched off to the Arduino. Wire colours are those of
+the splitter, not of the sauna's own ribbon.
+
+<p align="center">
+  <img src="img/connector.jpg" alt="The inline connector with the seven wires numbered: 7 key return, 6 unused +5 V, 5 GND (purple), 4 /E1, 3 A2+clock, 2 A1+data, 1 A0" width="520">
+  <img src="img/arduino.jpg" alt="The Arduino UNO R4 WiFi with the tap wires on D2–D6 and GND" width="520">
+</p>
 
 ### Powering
 
