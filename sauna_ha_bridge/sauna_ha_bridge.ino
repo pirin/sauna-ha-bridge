@@ -14,7 +14,7 @@
 //   wire 4  /E1 enable: high = blank + shift,     D3  (input)
 //           low = selected digit lit, keys read
 //   wire 5  GND                                   GND
-//   wire 6  +5 V                                  NOT CONNECTED (USB powers the board)
+//   wire 6  +5 V                                  NOT CONNECTED (board runs on 12 V via the barrel jack)
 //   wire 7  key return (diode-OR of buttons)      D6  (input; driven LOW to press)
 //
 // FRAME: box raises wire 4, clocks 8 segment bits into the 164 (data on wire 2,
