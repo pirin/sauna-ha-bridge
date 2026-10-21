@@ -52,9 +52,11 @@ has repeated three times. Measured details are in [docs/protocol.md](docs/protoc
 ## Hardware
 
 - Arduino UNO R4 WiFi (5 V logic — connects directly to the panel's 5 V lines)
-- An inline pass-through for the panel ribbon so nothing is cut (a 6S JST-XH
-  balance-lead extension fits the 2.54 mm connector; one wire is simply not tapped)
-- USB power for the Arduino (see [Powering](#powering))
+- An inline pass-through for the panel ribbon so nothing is cut. On this sauna the
+  ribbon uses a **JST-SM 2.5 mm 7-pin** connector: one male and one female JST-SM
+  housing make a custom patch cable that plugs in between panel and box, with each
+  wire branched off to the Arduino
+- 12 V for the Arduino's barrel jack (see [Powering](#powering))
 - Optional 3D-printed cover: [hardware/sauna_arduino_cover.3mf](hardware/sauna_arduino_cover.3mf)
 
 ### Wiring
@@ -66,7 +68,7 @@ has repeated three times. Measured details are in [docs/protocol.md](docs/protoc
 | 3 | digit select A2 **and** 164 clock | D2 |
 | 4 | `/E1` enable (high = blank + shift, low = digit lit, keys scanned) | D3 |
 | 5 | GND | GND — **connect first** |
-| 6 | +5 V from the box | **not connected** |
+| 6 | +5 V from the box | **not connected** (see Powering) |
 | 7 | key return (diode-OR of the buttons) | D6 |
 
 ```mermaid
@@ -87,7 +89,7 @@ flowchart LR
         GND
         D6
     end
-    USB[USB wall adapter] --> R4
+    PSU[12 V supply already in the sauna] --> R4
     R4 -. Wi-Fi / MQTT .-> HA[Home Assistant]
 ```
 
@@ -106,10 +108,15 @@ the splitter, not of the sauna's own ribbon.
 
 ### Powering
 
-Power the Arduino from USB. Wire 6 is the box's 5 V logic supply with unknown
-headroom; the R4 WiFi draws 100–150 mA with 300 mA bursts. If you do want to use
-it, feed it into the **5V pin** only (never VIN), never together with USB, and
-measure the box's regulator first.
+This build powers the Arduino through its barrel jack from the **12 V supply
+already present in the sauna's wiring** (the lighting / accessory feed), so no
+extra adapter runs into the cabin. The barrel jack is regulated on the board, which
+makes it the clean option; USB from a wall adapter works just as well.
+
+Wire 6 of the ribbon is the box's own 5 V logic supply with unknown headroom, and
+the R4 WiFi draws 100–150 mA with 300 mA bursts, so it is left untouched. If you
+do want to use it, feed it into the **5V pin** only (never VIN), never together
+with another supply, and measure the box's regulator first.
 
 ## Software
 
