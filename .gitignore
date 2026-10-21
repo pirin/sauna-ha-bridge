@@ -17,3 +17,7 @@ build/
 # phone originals (EXIF, GPS) — keep out of the repo
 img/*.HEIC
 img/*.heic
+
+# local Claude notes (LAN details)
+CLAUDE.md
+.claude/
