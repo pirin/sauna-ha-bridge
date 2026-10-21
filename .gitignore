@@ -1,0 +1,15 @@
+# local credentials — never commit
+sauna_ha_bridge/arduino_secrets.h
+*.secrets.h
+.env
+
+# build output
+build/
+*.bin
+*.elf
+*.hex
+*.map
+
+# OS / editor
+.DS_Store
+.vscode/

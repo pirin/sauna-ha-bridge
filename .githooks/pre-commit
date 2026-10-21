@@ -1,0 +1,12 @@
+#!/bin/sh
+# Refuse to commit secrets or LAN details. Install with: git config core.hooksPath .githooks
+# Prints only locations, never the matched text.
+fail=0
+if git diff --cached --name-only | grep -qE '(^|/)arduino_secrets\.h$'; then
+  echo "pre-commit: arduino_secrets.h is staged — unstage it (it is gitignored for a reason)"; fail=1
+fi
+for f in $(git diff --cached --name-only --diff-filter=AM -- . ':!.githooks/pre-commit' ':!*.example'); do
+  n=$(git show ":$f" | grep -nE '(192\.168\.|10\.[0-9]+\.[0-9]+\.|172\.(1[6-9]|2[0-9]|3[01])\.)[0-9]+|SECRET_(SSID|PASS|WEB_PASS)[[:space:]]+"[^"]' | cut -d: -f1 | tr '\n' ' ')
+  if [ -n "$n" ]; then echo "pre-commit: possible secret or private address in $f at line(s) $n"; fail=1; fi
+done
+exit $fail
