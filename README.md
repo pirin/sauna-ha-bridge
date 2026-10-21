@@ -11,7 +11,7 @@ No cloud, no cutting the loop: the Arduino sits alongside the original panel, wh
 keeps working exactly as before.
 
 <p align="center">
-  <img src="img/panel.jpg" alt="The sauna control panel: timer and temperature displays, heat and power LEDs, light, colour, power and up/down buttons" width="320">
+  <img src="img/panel.jpg" alt="The sauna control panel: timer and temperature displays, heat and power LEDs, light, colour, power and up/down buttons" width="520">
   <img src="img/installed.jpg" alt="The Arduino in its cover under the bench, tapping the panel ribbon through an inline splitter" width="420">
 </p>
 
