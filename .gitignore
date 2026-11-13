@@ -21,3 +21,6 @@ img/*.heic
 # local Claude notes (LAN details)
 CLAUDE.md
 .claude/
+
+# packed over-the-air images
+*.ota

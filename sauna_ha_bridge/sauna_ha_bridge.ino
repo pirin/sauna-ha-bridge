@@ -41,11 +41,19 @@
 //
 // WEB: HTTP Basic auth (any username + WEB_PASS). GET serves the page, /status and
 // /learn; everything that changes state is POST + an X-Sauna header (no CSRF).
+//
+// UPDATES OVER WI-FI: POST /ota makes the board fetch a packed image (.ota) from the
+// machine that sent the request and flash itself; tools/ota_deploy.py does the whole
+// round trip. Only in standby. Needs Wi-Fi module firmware 0.3.0 or newer.
 
 #include "WiFiS3.h"
 #include <PubSubClient.h>
 #include <EEPROM.h>
 #include "Arduino_LED_Matrix.h"
+#include "OTAUpdate.h"
+
+// stamped into the image; tools/ota_deploy.py reads it back from /status to prove a flash took
+const char BUILD[] = "sauna-build " __DATE__ " " __TIME__;
 
 // ---------- credentials live in arduino_secrets.h (gitignored) ----------
 #if __has_include("arduino_secrets.h")
@@ -80,7 +88,7 @@ uint8_t BTN_POWER = 7, BTN_LIGHT = 4, BTN_COLOR = 5;    // COLOR toggles the lig
 uint8_t BTN_TEMP_UP = 3, BTN_TEMP_DN = 2, BTN_TIME_UP = 1, BTN_TIME_DN = 0;
 // Units / ranges for Home Assistant (ranges only bound the stepping loops)
 const char* TEMP_UNIT = "\\u00b0C";
-const int   SET_MIN = 30, SET_MAX = 65, TIMER_MIN = 0, TIMER_MAX = 90;
+const int   SET_MIN = 30, SET_MAX = 65, TIMER_MIN = 0, TIMER_MAX = 60;
 // After a TEMP button press the TEMPERATURE digits blink the setpoint for a few seconds.
 const uint32_t SET_WINDOW_MS = 6000;
 const uint16_t PRESS_HOLD_MS = 180, PRESS_GAP_MS = 220;
@@ -244,38 +252,65 @@ void press(uint8_t btn){
   injectAddr=btn; capture(PRESS_HOLD_MS*1000UL); injectAddr=255; keyDrive(false);
   capture(PRESS_GAP_MS*1000UL);
 }
-void cmdPower(bool on){ refreshState(); if(gRunning==on) return; press(BTN_POWER); }
+// "on" is read off the display, which lags a POWER press: it takes a moment to light,
+// and standby is only recognised after 1.5 s of blank digits. Announce the target at
+// once, then hold until the display agrees (or give up and let the real state stand),
+// so the switch never reports the old state in between.
+const uint32_t POWER_SETTLE_MS = 6000;
+void cmdPower(bool on){
+  refreshState(); if(gRunning==on) return;
+  if(mqtt.connected()) mqtt.publish("sauna/power",on?"ON":"OFF",true);
+  press(BTN_POWER);
+  uint32_t t0=millis();
+  while(millis()-t0 < POWER_SETTLE_MS){ wait(50); refreshState(); if(gRunning==on) break; }
+}
 void cmdLight(bool on){ if(lightOn==on) return; press(BTN_LIGHT); lightOn=on; }
 void cmdColor(){ press(BTN_COLOR); }
-// read a value while the display blinks: poll up to ~1.2 s for a non-blank reading
-int readSettled(int (*reader)()){
-  int cur=-1;
-  for(int i=0;i<24;i++){ wait(50); refreshState(); cur=reader(); if(cur>=0) break; }
-  return cur;
+// ---- stepping the setpoint / timer ----
+// Readings come straight off the display, never from a cached value: the digits blink
+// while a value is being adjusted (blank phases), and the two digits of a number latch
+// in separate frames, so a reading counts only when it is lit and the same on two polls.
+const uint32_t STEP_READ_MS = 1500;
+int readSetNow(){ return setWindow() ? readTemp() : -1; }   // temperature digits show the setpoint only in the window
+int readTimerNow(){ return readRight(); }
+// first stable lit reading that differs from `before` (pass -1 for "any"); when nothing
+// new shows up within STEP_READ_MS: `before` if that is still what is displayed, else -1
+int readStable(int (*reader)(), int before){
+  uint32_t t0=millis(); int prev=-1; bool sawBefore=false;
+  do{ wait(40); refreshState(); int v=reader();
+      if(v>=0){ if(v==before) sawBefore=true; else if(v==prev) return v; }
+      prev=v;
+  } while(millis()-t0 < STEP_READ_MS);
+  return sawBefore ? before : -1;
 }
-// step toward target, re-reading the display after each press; stops when reached,
-// stuck twice in a row (end of range, or a press that only woke the display), or after maxSteps
-void stepTo(int target, uint8_t up, uint8_t dn, int (*reader)(), int maxSteps){
+// Step toward target, confirming each press on the display before the next one. Stops
+// when reached, when the display goes unreadable, after 3 presses in a row that change
+// nothing (end of the range, or presses not landing), when it starts hunting around a
+// value the panel cannot show (TIME UP moves in 5s), or after maxSteps.
+// A long walk runs inside the MQTT callback, where the client cannot service its
+// keep-alive: publishing every confirmed step keeps the broker from dropping us (which
+// would mark the whole device unavailable) and lets Home Assistant follow the value.
+void stepTo(int target, uint8_t up, uint8_t dn, int (*reader)(), int maxSteps, const char* topic){
   if(up>7||dn>7) return;
-  int last=-1000, stuck=0;
-  for(int i=0;i<maxSteps;i++){
-    int cur=readSettled(reader);
-    if(cur<0 || cur==target) return;
-    if(cur==last){ if(++stuck>=2) return; } else stuck=0;
-    last=cur; press(cur<target?up:dn);
+  int cur=readStable(reader,-1), misses=0, turns=0, dir=0;
+  for(int i=0; i<maxSteps && cur>=0 && cur!=target; i++){
+    int d = cur<target ? 1 : -1;
+    if(dir && d!=dir && ++turns>=3) return;
+    dir=d; press(d>0?up:dn);
+    int nxt=readStable(reader,cur);
+    if(nxt<0) return;
+    if(nxt==cur){ if(++misses>=3) return; } else misses=0;
+    cur=nxt;
+    if(mqtt.connected()) mqtt.publish(topic,String(cur).c_str(),true);
   }
 }
-int readSetHelper(){ return gSet; }
-int readTimerHelper(){ return gTimer; }
 void cmdTemp(int v){
   v=constrain(v,SET_MIN,SET_MAX);
   if(BTN_TEMP_UP>7||BTN_TEMP_DN>7) return;
-  gSet=-1; press(BTN_TEMP_UP);                       // first press wakes the setpoint display
-  int cur=readSettled(readSetHelper);
-  if(cur>v) press(BTN_TEMP_DN);
-  stepTo(v,BTN_TEMP_UP,BTN_TEMP_DN,readSetHelper,80);
+  if(!setWindow()) press(BTN_TEMP_UP);               // first press only wakes the setpoint display
+  stepTo(v,BTN_TEMP_UP,BTN_TEMP_DN,readSetNow,80,"sauna/set");
 }
-void cmdTimer(int v){ v=constrain(v,TIMER_MIN,TIMER_MAX); stepTo(v,BTN_TIME_UP,BTN_TIME_DN,readTimerHelper,40); }
+void cmdTimer(int v){ v=constrain(v,TIMER_MIN,TIMER_MAX); stepTo(v,BTN_TIME_UP,BTN_TIME_DN,readTimerNow,80,"sauna/timer"); }
 
 // ================= LED MATRIX =================
 const uint8_t FONT[10][5]={
@@ -322,8 +357,10 @@ void publishDiscovery(){
   disc("sensor","raw","\"name\":\"Panel raw frame\",\"uniq_id\":\"sauna_raw\",\"stat_t\":\"sauna/raw\",\"ent_cat\":\"diagnostic\"");
 }
 String rawHex(){ String s; for(int i=0;i<8;i++){ if(i) s+=' '; if(frame[i]<16) s+='0'; s+=String(frame[i],HEX); } return s; }
+bool pubRunning=false;          // power state as last published
 void publishState(){
   if(!mqtt.connected()) return;
+  pubRunning=gRunning;
   mqtt.publish("sauna/avail", panelAlive()?"online":"offline", true);
   mqtt.publish("sauna/live", gRunning?"online":"offline", true);   // temp + timer exist only while running
   if(gTemp>=0)  mqtt.publish("sauna/temp",String(gTemp).c_str(),true);
@@ -355,6 +392,29 @@ bool mqttConnect(){
     publishState(); }
   return ok;
 }
+
+// ================= UPDATE OVER WI-FI =================
+// The Wi-Fi module downloads the image, checks its CRC and reflashes the main MCU; on
+// success update() never returns (the board restarts into the new sketch). A failure
+// leaves the running sketch untouched and is reported in /status.
+OTAUpdate ota;
+String otaUrl, fwVer;              // otaUrl set by POST /ota, consumed by loop()
+const char* otaStage = "idle"; int otaErr = 0;
+bool otaFail(const char* stage, int code){ otaStage = stage; otaErr = code; Serial.print("OTA "); Serial.print(stage); Serial.print(' '); Serial.println(code); return false; }
+bool runOta(){
+  String url = otaUrl; otaUrl = "";
+  Serial.print("OTA from "); Serial.println(url);
+  if(mqtt.connected()){ mqtt.publish("sauna/avail","offline",true); mqtt.disconnect(); }
+  int r = ota.begin("/update.bin");              if(r != OTAUpdate::OTA_ERROR_NONE) return otaFail("failed: begin", r);
+  r = ota.download(url.c_str(), "/update.bin");  if(r <= 0) return otaFail("failed: download", r);
+  r = ota.verify();                              if(r != OTAUpdate::OTA_ERROR_NONE) return otaFail("failed: verify", r);
+  r = ota.update("/update.bin");                 if(r != OTAUpdate::OTA_ERROR_NONE) return otaFail("failed: update", r);
+  otaStage = "flashed"; return true;
+}
+bool otaNameOK(const String& f){
+  if(f.length()==0 || f.length()>64) return false;
+  for(unsigned i=0;i<f.length();i++){ char ch=f[i]; if(!(isalnum(ch)||ch=='.'||ch=='_'||ch=='-')) return false; }
+  return true; }
 
 // ================= WEB =================
 const char PAGE[] PROGMEM = R"HTML(<!DOCTYPE html><html><head>
@@ -411,6 +471,9 @@ void sendStatus(WiFiClient& c){ sendHead(c,"application/json");
   c.print(",\"raw\":\"");c.print(rawHex());c.print("\",\"key\":");c.print(lastKeyAddr==255?-1:(int)lastKeyAddr);
   c.print(",\"keyage\":");c.print(lastKeyAddr==255?0:(millis()-lastKeyMs));
   c.print(",\"mqtt\":");c.print(mqtt.connected()?1:0);
+  c.print(",\"build\":\"");c.print(BUILD);c.print("\",\"fw\":\"");c.print(fwVer);
+  c.print("\",\"ota\":\"");c.print(otaStage);c.print("\",\"otaerr\":");c.print(otaErr);
+  c.print(",\"up\":");c.print(millis()/1000);
   c.print(",\"sv\":\"");c.print(cfg.server);c.print("\",\"us\":\"");c.print(cfg.user);c.print("\"}"); }
 void sendLearn(WiFiClient& c){ sendHead(c,"application/json");
   c.print("{\"frames\":");c.print(frameCount);c.print(",\"raw\":[");
@@ -474,6 +537,13 @@ void route(WiFiClient& c,const String& m,const String& p,const String& body,bool
     cfg.port=pt.toInt()?pt.toInt():1883; saveCfg();
     mqtt.disconnect(); lastMqttTry=0; ok(c);
   }
+  else if(p.startsWith("/ota")){
+    // the image is fetched from the requester's own address, never from a URL in the request
+    int port=getParam(body,"port").toInt(); String f=getParam(body,"file");
+    if(port<1 || port>65535 || !otaNameOK(f)){ sendErr(c,"400 Bad Request"); return; }
+    refreshState(); if(gRunning){ sendErr(c,"409 Conflict"); return; }     // standby only
+    otaUrl="http://"+c.remoteIP().toString()+":"+String(port)+"/"+f; otaStage="queued"; otaErr=0; ok(c);
+  }
   else sendErr(c,"404 Not Found");
 }
 void handleClient(){
@@ -500,17 +570,29 @@ void handleClient(){
 }
 
 // ---- WiFi: retry the join until it works, log status every 10 s ----
+// Nothing here may wait forever: a join that hangs (seen once right after an update
+// over Wi-Fi: sketch running, module never back on the network until a power cycle)
+// would leave the board unreachable with nobody at the sauna to notice. Each round is
+// bounded (~35 s); every 3rd failed round soft-resets the module's Wi-Fi, and after 6
+// (~4 min) the module is restarted and the board reboots, which is what a power cycle does.
 uint32_t lastWifiLog=0;
+bool wifiUp(){ return WiFi.status()==WL_CONNECTED && WiFi.localIP()!=IPAddress(0,0,0,0); }
+void wifiHardRecover(){
+  Serial.println("\nWiFi: restarting the module and the board");
+  std::string res; modem.write(std::string(PROMPT(_RESET)), res, "%s", CMD(_RESET));
+  delay(3000); NVIC_SystemReset();
+}
 void wifiConnect(){
   Serial.print("Connecting to "); Serial.println(SSID);
   for(int attempt=1;;attempt++){
     WiFi.begin(SSID,PASS);
-    for(int i=0;i<30&&WiFi.status()!=WL_CONNECTED;i++){ delay(500); Serial.print('.'); }
-    if(WiFi.status()==WL_CONNECTED) break;
+    for(int i=0;i<40&&!wifiUp();i++){ delay(500); Serial.print('.'); }   // join + address, 20 s
+    if(wifiUp()) break;
     Serial.print("\nWiFi attempt "); Serial.print(attempt); Serial.print(" failed, status="); Serial.println(WiFi.status());
-    WiFi.disconnect(); delay(2000);
+    if(attempt>=6) wifiHardRecover();
+    if(attempt%3==0) WiFi.end(); else WiFi.disconnect();
+    delay(2000);
   }
-  while(WiFi.localIP()==IPAddress(0,0,0,0)){ delay(500); Serial.print('+'); }
   Serial.print("\nOpen http://"); Serial.println(WiFi.localIP());
 }
 
@@ -536,6 +618,8 @@ void setup(){
   loadCfg();
   matrix.begin(); clearFB(); render();
   wifiConnect();
+  fwVer = WiFi.firmwareVersion();
+  Serial.print(BUILD); Serial.print("  wifi-fw="); Serial.println(fwVer);
   server.begin();
 }
 
@@ -543,9 +627,11 @@ void loop(){
   capture(8000);                      // sniff the panel for 8 ms, then service everything else
   refreshState();
   handleClient();
+  if(otaUrl.length()) runOta();       // returns only on failure
   if(mqtt.connected()) mqtt.loop();
   else if(cfg.server[0] && millis()-lastMqttTry>5000){ lastMqttTry=millis(); mqttConnect(); }
-  if(mqtt.connected() && millis()-lastPub>3000){ lastPub=millis(); publishState(); }
+  // every 3 s, and at once when power changes (a press on the panel itself)
+  if(mqtt.connected() && (millis()-lastPub>3000 || gRunning!=pubRunning)){ lastPub=millis(); publishState(); }
   if(millis()-lastSwap>3000){ lastSwap=millis(); showTemp=!showTemp; }
   if(millis()-lastRender>50){ lastRender=millis(); render(); }
   learnLog();

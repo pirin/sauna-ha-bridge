@@ -150,7 +150,32 @@ The Arduino IDE works too: open the sketch folder, select "Arduino UNO R4 WiFi",
 install the PubSubClient library. The serial monitor prints the board's IP once it
 is on Wi-Fi.
 
-### 3. Connect to your broker
+### 3. Later updates over Wi-Fi
+
+Once a sketch with `/ota` is on the board (the first flash is always USB), new
+builds go over Wi-Fi:
+
+```bash
+tools/ota_deploy.py --board <board-ip>      # or SAUNA_BOARD=<board-ip>
+```
+
+It compiles, packs the image (Arduino's `.ota` format: LZSS + CRC header), checks
+the sauna is in standby, serves the image from your machine, asks the board to
+fetch it, and waits until `/status` reports the new build id. One JSON line, exit
+0 on success. The board's Wi-Fi module does the download, CRC check and reflash,
+which takes about a minute; a failed download or check leaves the running sketch
+untouched and shows up in `/status` (`ota`, `otaerr`).
+
+- Needs Wi-Fi module firmware **0.3.0 or newer** (`fw` in `/status`).
+- The board only fetches from the address the request came from, and only in
+  standby (HTTP 409 while the sauna is on).
+- There is no rollback: a build that boots but never joins Wi-Fi needs USB again.
+- After an update the Wi-Fi module occasionally fails to rejoin (the LED matrix
+  stays on two dots). The sketch bounds every join attempt, soft-resets the module
+  after three failures and restarts module and board after six (about 4 minutes);
+  a power cycle does the same at once.
+
+### 4. Connect to your broker
 
 Open `http://<board-ip>/` (any username, the web-page login). Enter the MQTT
 broker host, port and user, click Save. The device **Sauna** appears in Home
@@ -163,7 +188,7 @@ Assistant under Settings → Devices (MQTT integration with discovery enabled).
 | Power | switch | "on" is derived from the display being lit |
 | Temperature | sensor (°C) | unavailable in standby |
 | Setpoint | number 30–65 | stepped with TEMP ± presses; updates when changed |
-| Timer | number 0–90 min | stepped with TIME ± presses; unavailable in standby |
+| Timer | number 0–60 min | stepped with TIME ± presses; unavailable in standby |
 | Heating | binary sensor | the panel's HEAT indicator |
 | Light | light | state = last command (the panel has no light indicator) |
 | Light color | button | toggles white / red |
@@ -182,7 +207,8 @@ State: `sauna/temp`, `sauna/set`, `sauna/timer`, `sauna/heat`, `sauna/power`,
 `POST` with an `X-Sauna: 1` header (so a foreign web page cannot trigger it):
 `/power_on`, `/power_off`, `/temp_up`, `/temp_down`, `/timer_up`, `/timer_down`,
 `/light_on`, `/light_off`, `/color`, `/press` (`addr=0..7`, raw scan address),
-`/keytest` (drives the key line and reads it back), `/savecfg`.
+`/keytest` (drives the key line and reads it back), `/savecfg`, `/ota`
+(`port=…&file=…`, see "Later updates over Wi-Fi").
 
 ```bash
 curl -u x:<web login> http://<ip>/status
@@ -196,7 +222,9 @@ curl -u x:<web login> -X POST -H 'X-Sauna: 1' -d '' http://<ip>/temp_up
   handles the window; HA's setpoint updates when it is changed, not continuously.
 - TIME UP rounds the timer up to the next 5 minutes.
 - The POWER LED is not driven through the shift register, so "on" means "display
-  lit". Standby blanks everything.
+  lit". Standby blanks everything. The display lags a POWER press (and standby is
+  only recognised after 1.5 s dark), so a power command reports its target at once
+  and then waits up to 6 s for the display to agree.
 - The setpoint and timer ranges are only bounds for the stepping loops; the
   panel's own limits win (a loop stops when a press changes nothing twice).
 
