@@ -393,7 +393,8 @@ void render(){ clearFB();
   else if(!gRunning){ drawOff(); }                  // standby
   else if(showTemp){ drawNumber(gTemp); fb[0][10]=fb[0][11]=fb[1][10]=fb[1][11]=1; }
   else { drawNumber(gTimer); fb[2][5]=fb[4][5]=1; }
-  if(lightOn){ fb[5][10]=fb[6][10]=fb[7][10]=fb[7][11]=1; }
+  // bottom-right corner: "L" = light on (white), "r" = the red light (known only with the lamp wires)
+  if(lightOn){ fb[5][10]=fb[6][10]=fb[7][10]=1; if(lampWired && lampRed) fb[5][11]=1; else fb[7][11]=1; }
   if(gHeat){ fb[7][0]=fb[7][1]=1; }
   matrix.renderBitmap(fb,8,12); }
 
