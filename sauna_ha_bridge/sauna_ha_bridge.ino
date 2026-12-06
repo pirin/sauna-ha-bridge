@@ -51,7 +51,6 @@
 #include <EEPROM.h>
 #include "Arduino_LED_Matrix.h"
 #include "OTAUpdate.h"
-#include <Wire.h>
 
 // stamped into the image; tools/ota_deploy.py reads it back from /status to prove a flash took
 const char BUILD[] = "sauna-build " __DATE__ " " __TIME__;
@@ -226,36 +225,50 @@ uint32_t setHoldUntil=0;       // temperature digits blink the setpoint for a wh
 uint32_t lastLitMs=0;          // last time any digit was lit (standby = everything blank)
 uint32_t prevLightKeyMs=0;
 
-// ---- light sensor (optional): BH1750 on I2C, SDA = A4, SCL = A5, 5 V, GND ----
-// The panel never reports the cabin light, so without a sensor the light state is a
-// guess (our own presses + presses seen on the panel) and one missed press inverts it
-// for good. With a BH1750 facing the lamp the state is measured: lightOn follows the
-// lux reading and cmdLight() presses until the lamp agrees. No sensor on the bus =
-// the old guessed behaviour, so the sketch runs the same with or without one.
-uint8_t LUX_ADDR = 0x23;                        // 0x23 with ADDR low, 0x5C with ADDR high; both are tried
-const float    LUX_ON = 20, LUX_OFF = 10;       // lamp on above / off below (hysteresis between)
-const uint32_t LUX_READ_MS = 250, LUX_RETRY_MS = 30000, LUX_REARM_MS = 60000;
-bool luxOk=false; float gLux=-1; uint8_t luxFails=0;
-uint32_t luxAt=0, luxTry=0, luxArmed=0;
-bool luxMode(uint8_t addr){ Wire.beginTransmission(addr); Wire.write(0x10); return Wire.endTransmission()==0; }  // continuous, 1 lx
-bool luxStart(){ if(luxMode(LUX_ADDR)) return true; uint8_t other = LUX_ADDR==0x23 ? 0x5C : 0x23;
-  if(luxMode(other)){ LUX_ADDR=other; return true; } return false; }
-bool lightMeasured(){ return luxOk && gLux>=0; }
-void luxPoll(){
-  uint32_t now=millis();
-  if(!luxOk){                                   // look for the sensor at start and every 30 s
-    if(luxTry && now-luxTry<LUX_RETRY_MS) return;
-    luxTry=now|1; if(!luxStart()) return;
-    luxOk=true; luxFails=0; luxAt=now; luxArmed=now; gLux=-1; return;   // first reading is ready ~180 ms later
-  }
-  if(now-luxAt<LUX_READ_MS) return; luxAt=now;
-  if(Wire.requestFrom(LUX_ADDR,(uint8_t)2)==2){
-    uint16_t raw=((uint16_t)Wire.read()<<8); raw|=Wire.read();
-    gLux=raw/1.2f; luxFails=0;
-    if(gLux>=LUX_ON) lightOn=true; else if(gLux<=LUX_OFF) lightOn=false;
-  } else if(++luxFails>=5){ luxOk=false; gLux=-1; luxTry=now|1; }
-  // a sensor that lost power comes back powered down: re-send the mode now and then
-  if(luxOk && now-luxArmed>LUX_REARM_MS){ luxArmed=now; luxStart(); }
+// ---- lamp wires (optional): the lamp board's R and H channel wires, one diode each ----
+// The panel never reports the cabin light, so without these the light state is a guess
+// (our own presses + presses seen on the panel) and one missed press inverts it for good.
+// The lamp board (common +12 V, the box pulls a channel to ground to light it) has R at
+// 0 V whenever a light is on, white or red, and H at 0 V only with the red light. Each
+// wire goes to its pin through a diode (cathode towards the lamp), so the lamp's voltage
+// never reaches the board. Nothing to configure: the first time R is seen lit the wires
+// are remembered (EEPROM) and from then on the light state is read from them, and
+// cmdLight() presses until the lamp agrees; POST /lamp_forget undoes it.
+const uint8_t  PIN_LAMP_R = 9, PIN_LAMP_H = 8;
+const int      LAMP_EE = 200; const uint8_t LAMP_MAGIC = 0xA7;
+bool lampWired=false, lampRed=false; uint8_t lampCand=255, lampN=0;
+// Reading a channel. A lit channel is held at 0 V by the box (a stiff node); an unlit one
+// floats, and with the diode and pull-up attached it settles around 3 V — between the
+// input's two thresholds, so a plain read just keeps the last value. So the pin is
+// probed: pushed HIGH for an instant, pulled LOW, released to its pull-up and watched.
+// An unlit channel comes back HIGH within a few ms (measured 12 us .. 4 ms); a lit one
+// never does (measured: not within 30 ms).
+const uint32_t LAMP_PROBE_US = 12000;
+bool lampLit(uint8_t pin){
+  digitalWrite(pin,HIGH); pinMode(pin,OUTPUT); delayMicroseconds(20);
+  digitalWrite(pin,LOW);  delayMicroseconds(20);
+  uint32_t t0=micros(); pinMode(pin,INPUT_PULLUP);
+  while(micros()-t0 < LAMP_PROBE_US){ if(digitalRead(pin)==HIGH) return false; }
+  return true;
+}
+uint32_t lampAt=0; uint8_t lampRaw=0;
+void lampPoll(){
+  if(millis()-lampAt<200) return; lampAt=millis();
+  uint8_t v = lampLit(PIN_LAMP_R) ? 1 : 0; if(v && lampLit(PIN_LAMP_H)) v|=2; lampRaw=v;
+  if(v!=lampCand){ lampCand=v; lampN=0; return; }            // same on 2 polls in a row before it counts
+  lampN=1;
+  if(!lampWired){ if(!(v&1)) return; lampWired=true; EEPROM.write(LAMP_EE,LAMP_MAGIC); }
+  lightOn = v&1; lampRed = (v&3)==3;
+}
+const char* lampColor(){ return !lightOn ? "off" : (lampRed ? "red" : "white"); }
+
+// diagnostic: how long a pin takes to change after being set, with and without the pull-up
+// (-1 = it never changed within 30 ms). A poor man's voltmeter for the two lamp wires.
+long lampEdge(uint8_t pin, bool startHigh, bool pullup){
+  digitalWrite(pin, startHigh?HIGH:LOW); pinMode(pin,OUTPUT); delayMicroseconds(20);
+  uint32_t t0=micros(); pinMode(pin, pullup?INPUT_PULLUP:INPUT);
+  while(micros()-t0 < 30000){ if((digitalRead(pin)==HIGH) != startHigh) return (long)(micros()-t0); }
+  return -1;
 }
 bool setWindow(){
   if((int32_t)(setHoldUntil-millis())>0) return true;
@@ -273,7 +286,7 @@ void refreshState(){
   if(!gRunning){ gTemp = -1; gTimer = -1; }      // standby: nothing to read, show "--"
   // a physical LIGHT press toggles our light state (one event per press, not per scan)
   if(lastKeyAddr==BTN_LIGHT && lastKeyMs!=prevLightKeyMs){
-    if(lastKeyMs-prevLightKeyMs>400 && !lightMeasured()) lightOn=!lightOn; prevLightKeyMs=lastKeyMs; }
+    if(lastKeyMs-prevLightKeyMs>400 && !lampWired) lightOn=!lightOn; prevLightKeyMs=lastKeyMs; }
 }
 
 // ================= KEY INJECTION =================
@@ -297,16 +310,18 @@ void cmdPower(bool on){
   uint32_t t0=millis();
   while(millis()-t0 < POWER_SETTLE_MS){ wait(50); refreshState(); if(gRunning==on) break; }
 }
-// With a sensor: press, watch the lamp, press again if it did not follow. At most three
-// presses — an odd number, so even with a blind or badly placed sensor the lamp ends up
-// toggled once, which is what the sketch did before it could see.
+// Without the lamp wires the light is one blind press. With them the two buttons are
+// known for what they are: LIGHT switches the white light on and off, COLOR switches the
+// red one, and both can be lit together. So "off" presses COLOR while red is lit, then
+// LIGHT while anything still is — each press confirmed on the wires, four at most.
 const uint32_t LIGHT_SETTLE_MS = 1500;
 void cmdLight(bool on){
-  if(!lightMeasured()){ if(lightOn==on) return; press(BTN_LIGHT); lightOn=on; return; }
-  for(uint8_t i=0; i<3 && lightOn!=on; i++){
-    press(BTN_LIGHT);
+  if(!lampWired){ if(lightOn==on) return; press(BTN_LIGHT); lightOn=on; return; }
+  for(uint8_t i=0; i<4 && lightOn!=on; i++){
+    uint8_t was=lampCand;
+    press(!on && lampRed ? BTN_COLOR : BTN_LIGHT);
     uint32_t t0=millis();
-    while(millis()-t0 < LIGHT_SETTLE_MS && lightOn!=on){ wait(50); luxPoll(); }
+    while(millis()-t0 < LIGHT_SETTLE_MS){ wait(25); lampPoll(); if(lampCand!=was && lampN>=1) break; }
   }
 }
 void cmdColor(){ press(BTN_COLOR); }
@@ -398,15 +413,16 @@ void publishDiscovery(){
   disc("switch","power","\"name\":\"Power\",\"uniq_id\":\"sauna_power\",\"cmd_t\":\"sauna/power/set\",\"stat_t\":\"sauna/power\"");
   disc("binary_sensor","heat","\"name\":\"Heating\",\"uniq_id\":\"sauna_heat\",\"stat_t\":\"sauna/heat\"");
   disc("button","color","\"name\":\"Light color\",\"uniq_id\":\"sauna_color\",\"cmd_t\":\"sauna/color/set\",\"pl_prs\":\"PRESS\"");
-  disc("sensor","lux","\"name\":\"Light level\",\"uniq_id\":\"sauna_lux\",\"dev_cla\":\"illuminance\",\"unit_of_meas\":\"lx\",\"stat_t\":\"sauna/lux\",\"ent_cat\":\"diagnostic\"");
+  disc("sensor","colorstate","\"name\":\"Light color state\",\"uniq_id\":\"sauna_color_state\",\"stat_t\":\"sauna/color\",\"icon\":\"mdi:palette\"");
+  mqtt.publish("homeassistant/sensor/sauna/lux/config","",true);   // entity of an earlier build: remove it
   disc("sensor","raw","\"name\":\"Panel raw frame\",\"uniq_id\":\"sauna_raw\",\"stat_t\":\"sauna/raw\",\"ent_cat\":\"diagnostic\"");
 }
 String rawHex(){ String s; for(int i=0;i<8;i++){ if(i) s+=' '; if(frame[i]<16) s+='0'; s+=String(frame[i],HEX); } return s; }
-bool pubRunning=false, pubLight=false;   // power and light state as last published
+bool pubRunning=false, pubLight=false, pubRed=false;   // power, light and colour as last published
 void publishState(){
   if(!mqtt.connected()) return;
-  pubRunning=gRunning; pubLight=lightOn;
-  if(gLux>=0) mqtt.publish("sauna/lux",String(gLux,0).c_str(),true);
+  pubRunning=gRunning; pubLight=lightOn; pubRed=lampRed;
+  if(lampWired) mqtt.publish("sauna/color",lampColor(),true);
   mqtt.publish("sauna/avail", panelAlive()?"online":"offline", true);
   mqtt.publish("sauna/live", gRunning?"online":"offline", true);   // temp + timer exist only while running
   if(gTemp>=0)  mqtt.publish("sauna/temp",String(gTemp).c_str(),true);
@@ -513,7 +529,7 @@ void sendPage(WiFiClient& c){ sendHead(c,"text/html"); c.print((const __FlashStr
 void sendStatus(WiFiClient& c){ sendHead(c,"application/json");
   c.print("{\"temp\":");c.print(gTemp);c.print(",\"set\":");c.print(gSet);c.print(",\"timer\":");c.print(gTimer);
   c.print(",\"run\":");c.print(gRunning?1:0);c.print(",\"heat\":");c.print(gHeat?1:0);c.print(",\"light\":");c.print(lightOn?1:0);
-  c.print(",\"lux\":");c.print(gLux,0);
+  c.print(",\"lamp\":\"");c.print(lampWired?lampColor():"none");c.print("\",\"lampraw\":");c.print(lampRaw);
   c.print(",\"alive\":");c.print(panelAlive()?1:0);
   c.print(",\"raw\":\"");c.print(rawHex());c.print("\",\"key\":");c.print(lastKeyAddr==255?-1:(int)lastKeyAddr);
   c.print(",\"keyage\":");c.print(lastKeyAddr==255?0:(millis()-lastKeyMs));
@@ -571,6 +587,15 @@ void route(WiFiClient& c,const String& m,const String& p,const String& body,bool
     sendHead(c,"application/json"); c.print("{\"drives_low\":"); c.print(lo); c.print("}"); }
   else if(p.startsWith("/light_on")){ cmdLight(true); publishState(); ok(c);}
   else if(p.startsWith("/light_off")){ cmdLight(false); publishState(); ok(c);}
+  else if(p.startsWith("/lampdiag")){ sendHead(c,"application/json"); c.print("{");
+    const uint8_t pins[2]={PIN_LAMP_R,PIN_LAMP_H}; const char* nm[2]={"R","H"};
+    for(int i=0;i<2;i++){ if(i) c.print(",");
+      c.print("\"");c.print(nm[i]);c.print("\":[");
+      c.print(lampEdge(pins[i],true,true));c.print(",");c.print(lampEdge(pins[i],false,true));c.print(",");
+      c.print(lampEdge(pins[i],true,false));c.print(",");c.print(lampEdge(pins[i],false,false));c.print("]");
+      pinMode(pins[i],INPUT_PULLUP); }
+    c.print("}"); }
+  else if(p.startsWith("/lamp_forget")){ lampWired=false; EEPROM.write(LAMP_EE,0); ok(c);}
   else if(p.startsWith("/power_on")){ cmdPower(true); ok(c);}
   else if(p.startsWith("/power_off")){ cmdPower(false); ok(c);}
   else if(p.startsWith("/temp_up")){ press(BTN_TEMP_UP); ok(c);}
@@ -663,7 +688,7 @@ void setup(){
     Serial.println("ERROR: panel pins must all be on RA4M1 port 1 (D2..D7 on the UNO R4 WiFi)");
   R_PORT1->PODR &= (uint16_t)~M_KEY;   // key pin's output latch = LOW; keyDrive() only flips its direction
   loadCfg();
-  Wire.begin(); Wire.setWireTimeout(5000);   // 5 ms: a missing sensor must not stall the sniffer
+  pinMode(PIN_LAMP_R,INPUT_PULLUP); pinMode(PIN_LAMP_H,INPUT_PULLUP); lampWired = EEPROM.read(LAMP_EE)==LAMP_MAGIC;
   matrix.begin(); clearFB(); render();
   wifiConnect();
   fwVer = WiFi.firmwareVersion();
@@ -674,13 +699,13 @@ void setup(){
 void loop(){
   capture(8000);                      // sniff the panel for 8 ms, then service everything else
   refreshState();
-  luxPoll();
+  lampPoll();
   handleClient();
   if(otaUrl.length()) runOta();       // returns only on failure
   if(mqtt.connected()) mqtt.loop();
   else if(cfg.server[0] && millis()-lastMqttTry>5000){ lastMqttTry=millis(); mqttConnect(); }
   // every 3 s, and at once when power or the light changes (a press on the panel itself)
-  if(mqtt.connected() && (millis()-lastPub>3000 || gRunning!=pubRunning || lightOn!=pubLight)){ lastPub=millis(); publishState(); }
+  if(mqtt.connected() && (millis()-lastPub>3000 || gRunning!=pubRunning || lightOn!=pubLight || lampRed!=pubRed)){ lastPub=millis(); publishState(); }
   if(millis()-lastSwap>3000){ lastSwap=millis(); showTemp=!showTemp; }
   if(millis()-lastRender>50){ lastRender=millis(); render(); }
   learnLog();
