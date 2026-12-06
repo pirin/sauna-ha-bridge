@@ -24,6 +24,8 @@ needs the map re-measured (see [Porting to another panel](#porting-to-another-pa
 - Live **temperature**, **timer** and **heater on/off** read from the panel
 - Control **power**, **setpoint**, **timer**, **light** and **light colour** from
   Home Assistant or from the board's built-in web page
+- Optional **light sensor** (BH1750): the light's state is measured instead of
+  guessed, and a command is repeated until the lamp follows
 - **MQTT auto-discovery** — the entities appear in Home Assistant by themselves
 - Broker address and credentials entered on the web page, stored in EEPROM
 - Temperature and timer show **unavailable** while the sauna is in standby
@@ -57,6 +59,8 @@ has repeated three times. Measured details are in [docs/protocol.md](docs/protoc
   housing make a custom patch cable that plugs in between panel and box, with each
   wire branched off to the Arduino
 - 12 V for the Arduino's barrel jack (see [Powering](#powering))
+- Optional BH1750 light sensor module (one with its own 3.3 V regulator) placed
+  on the cabin lamp: VCC → 5V, GND and ADDR → GND, SDA → A4, SCL → A5
 - Optional 3D-printed cover: [hardware/sauna_arduino_cover.3mf](hardware/sauna_arduino_cover.3mf)
 
 ### Wiring
@@ -190,14 +194,15 @@ Assistant under Settings → Devices (MQTT integration with discovery enabled).
 | Setpoint | number 30–65 | stepped with TEMP ± presses; updates when changed |
 | Timer | number 0–60 min | stepped with TIME ± presses; unavailable in standby |
 | Heating | binary sensor | the panel's HEAT indicator |
-| Light | light | state = last command (the panel has no light indicator) |
+| Light | light | measured by the light sensor when one is fitted; otherwise state = last command (the panel has no light indicator) |
+| Light level | diagnostic sensor (lx) | only with the light sensor fitted |
 | Light color | button | toggles white / red |
 | Panel raw frame | diagnostic sensor | the 8 latched bytes |
 
 ### MQTT topics
 
 State: `sauna/temp`, `sauna/set`, `sauna/timer`, `sauna/heat`, `sauna/power`,
-`sauna/light`, `sauna/raw`; availability `sauna/avail` (board online) and
+`sauna/light`, `sauna/lux`, `sauna/raw`; availability `sauna/avail` (board online) and
 `sauna/live` (sauna running). Commands: `sauna/power/set`, `sauna/set/set`,
 `sauna/timer/set`, `sauna/light/set` (`ON`/`OFF`), `sauna/color/set`.
 
